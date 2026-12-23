@@ -1,108 +1,82 @@
-import asyncio
-import re
-from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
+import json
+import urllib.error
+import urllib.request
+from datetime import date
 
-URL = "https://bolshoi.ru/performances/ballet/nutcracker#anchor-5"
+API_URL = "https://ticket.bolshoi.ru/api/v1/client/shows"
+HEADERS = {
+    "Accept": "application/json",
+    "User-Agent": "Mozilla/5.0 (compatible; BolshoiTicketMonitor/1.0)",
+}
 
-NO_TICKETS = [
-    "билетов нет",
-    "нет билетов",
-    "билеты отсутствуют",
-]
-BUY_WORDS = [
-    "купить билет",
-    "купить",
-    "выбрать места",
-    "выбрать билет",
-    "в корзину",
-]
+def main():
+    request = urllib.request.Request(API_URL, headers=HEADERS)
 
-def normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", text.lower()).strip()
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            status = response.status
+            raw = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as error:
+        status = error.code
+        raw = error.read().decode("utf-8", errors="replace")
+    except Exception as error:
+        raise RuntimeError(f"Не удалось подключиться к билетному API: {error}") from error
 
-async def main():
-    async with async_playwright() as p:
-        browser = await p.chromium.launch()
-        page = await browser.new_page(
-            locale="ru-RU",
-            timezone_id="Europe/Moscow",
-            user_agent=(
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
+    print(f"API: {API_URL}")
+    print(f"HTTP status: {status}")
 
-        # Images, fonts and video are not needed for ticket-status detection.
-        async def filter_heavy_resources(route):
-            if route.request.resource_type in ("image", "font", "media"):
-                await route.abort()
-            else:
-                await route.continue_()
+    if status in (401, 403):
+        print("API требует авторизацию или блокирует запрос из GitHub Actions.")
+        print("Ответ сервера (первые 1000 символов):")
+        print(raw[:1000])
+        raise SystemExit(2)
 
-        await page.route("**/*", filter_heavy_resources)
+    if status != 200:
+        print("Ответ сервера (первые 1000 символов):")
+        print(raw[:1000])
+        raise RuntimeError(f"Билетный API вернул HTTP {status}")
 
-        print(f"Открываю: {URL}", flush=True)
-        response = None
-        try:
-            # 'commit' waits only for the response headers, not for every
-            # script, image or analytics request to finish loading.
-            response = await page.goto(URL, wait_until="commit", timeout=60000)
-        except PlaywrightTimeoutError:
-            print("Не удалось получить ответ от сайта за 60 секунд.", flush=True)
-            await browser.close()
-            raise
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as error:
+        print("Сервер вернул не JSON. Начало ответа:")
+        print(raw[:1000])
+        raise RuntimeError("Не удалось разобрать ответ билетного API") from error
 
-        print(f"HTTP status: {response.status if response else 'нет ответа'}", flush=True)
+    if isinstance(data, dict):
+        data = data.get("data", data.get("shows", data))
 
-        try:
-            await page.wait_for_load_state("domcontentloaded", timeout=20000)
-        except PlaywrightTimeoutError:
-            print("DOM не сообщил о полной загрузке; пробую прочитать уже загруженную страницу.", flush=True)
+    if not isinstance(data, list):
+        print(json.dumps(data, ensure_ascii=False)[:2000])
+        raise RuntimeError("Неожиданный формат списка сеансов")
 
-        try:
-            await page.locator("body").wait_for(state="attached", timeout=15000)
-            await page.wait_for_timeout(5000)
-            title = await page.title()
-            body = await page.locator("body").inner_text(timeout=20000)
-        except PlaywrightTimeoutError:
-            print("Страница ответила, но её текст не удалось получить.", flush=True)
-            await browser.close()
-            raise
+    print(f"Всего сеансов в API: {len(data)}")
+    found = []
 
-        text = normalize(body)
-        print(f"Заголовок: {title}", flush=True)
-        print(f"Размер видимого текста: {len(body)} символов", flush=True)
+    for show in data:
+        if not isinstance(show, dict):
+            continue
+        name = str(show.get("showName", "")).strip()
+        show_date = str(show.get("specDate", ""))[:10]
+        start_time = str(show.get("startTime", ""))[:5]
 
-        blocked_words = ["captcha", "проверка безопасности", "доступ ограничен", "access denied"]
-        if response and response.status >= 400:
-            status = "HTTP_ERROR"
-        elif any(word in text for word in blocked_words):
-            status = "BLOCKED_OR_CHALLENGE"
-        elif any(word in text for word in NO_TICKETS):
-            status = "NO_TICKETS"
-        elif any(word in text for word in BUY_WORDS):
-            status = "POSSIBLE_TICKETS"
-        else:
-            status = "UNKNOWN"
+        if "щелкунчик" not in name.lower().replace("ё", "е"):
+            continue
+        if not show_date.startswith("2027-01-"):
+            continue
 
-        print(f"Статус проверки: {status}", flush=True)
-        print("--- Строки страницы, связанные с билетами и датами ---", flush=True)
-        relevant = [
-            line.strip() for line in body.splitlines()
-            if re.search(r"билет|январ|янв|купить|места|2027", line, re.I)
-        ]
-        for line in relevant[:80]:
-            print(line[:300], flush=True)
+        item = {
+            "showId": show.get("showId"),
+            "showName": name,
+            "specDate": show_date,
+            "startTime": start_time,
+        }
+        found.append(item)
+        print("Найден сеанс: " + json.dumps(item, ensure_ascii=False))
 
-        if status == "UNKNOWN":
-            print("--- Начало текста страницы для диагностики ---", flush=True)
-            print(body[:3500], flush=True)
-
-        await browser.close()
-
-        # Unknown/block/error must not be interpreted as "no tickets".
-        if status in ("UNKNOWN", "BLOCKED_OR_CHALLENGE", "HTTP_ERROR"):
-            raise RuntimeError(f"Не удалось надёжно определить статус: {status}")
+    print(f"Январских сеансов «Щелкунчик» 2027 найдено: {len(found)}")
+    if not found:
+        print("Это ещё не означает, что билетов нет: проверен только список сеансов, не схема мест.")
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
